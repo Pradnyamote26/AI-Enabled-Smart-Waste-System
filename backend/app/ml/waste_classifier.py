@@ -12,25 +12,54 @@ from app.config import Config
 
 logger = logging.getLogger(__name__)
 
-try:
-    import torch
-    import torch.nn as nn
-    import torchvision.transforms as transforms
-    from torchvision.models import mobilenet_v3_small
-    HAS_TORCH = True
-except ImportError:
-    HAS_TORCH = False
-    torch = None
-    nn = None
-    transforms = None
-    mobilenet_v3_small = None
+# Lazy-loaded ML runtime handles so importing this module at server startup
+# does not allocate hundreds of MB of RAM before an AI endpoint is called.
+HAS_TORCH = False
+torch = None
+nn = None
+transforms = None
+mobilenet_v3_small = None
 
-try:
-    import onnxruntime as ort
-    HAS_ONNX = True
-except ImportError:
-    HAS_ONNX = False
-    ort = None
+HAS_ONNX = False
+ort = None
+
+
+def _ensure_torch():
+    """Import PyTorch and TorchVision on demand."""
+    global HAS_TORCH, torch, nn, transforms, mobilenet_v3_small
+    if torch is not None:
+        return True
+    try:
+        import torch as _torch
+        import torch.nn as _nn
+        import torchvision.transforms as _transforms
+        from torchvision.models import mobilenet_v3_small as _mobilenet_v3_small
+
+        torch = _torch
+        nn = _nn
+        transforms = _transforms
+        mobilenet_v3_small = _mobilenet_v3_small
+        HAS_TORCH = True
+        return True
+    except ImportError:
+        HAS_TORCH = False
+        return False
+
+
+def _ensure_onnx():
+    """Import ONNX Runtime on demand."""
+    global HAS_ONNX, ort
+    if ort is not None:
+        return True
+    try:
+        import onnxruntime as _ort
+
+        ort = _ort
+        HAS_ONNX = True
+        return True
+    except ImportError:
+        HAS_ONNX = False
+        return False
 
 MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "models"))
 WEIGHTS_PATH = os.path.join(MODELS_DIR, "ecovision_wastenet_mobilenetv3.pt")
@@ -83,7 +112,7 @@ class WasteClassifier:
                 logger.warning("Failed to read class_mapping.json: %s", e)
 
         # 1. Primary PyTorch MobileNetV3-Small Artifact
-        if HAS_TORCH and os.path.exists(self._weights_path) and os.path.exists(self._class_map_path):
+        if os.path.exists(self._weights_path) and os.path.exists(self._class_map_path) and _ensure_torch():
             try:
                 model = mobilenet_v3_small(weights=None)
                 num_ftrs = model.classifier[3].in_features
@@ -109,7 +138,7 @@ class WasteClassifier:
                 logger.warning("Failed to load PyTorch trained weights (%s). Checking alternatives.", e)
 
         # 2. Optional ONNX Runtime MobileNetV3-Small Artifact
-        if HAS_ONNX and os.path.exists(ONNX_WEIGHTS_PATH) and os.path.exists(self._class_map_path):
+        if os.path.exists(ONNX_WEIGHTS_PATH) and os.path.exists(self._class_map_path) and _ensure_onnx():
             try:
                 self.onnx_session = ort.InferenceSession(ONNX_WEIGHTS_PATH, providers=["CPUExecutionProvider"])
                 self.is_trained_model = True
@@ -399,6 +428,7 @@ class WasteClassifier:
         if self.is_trained_model and (self.torch_model is not None or self.onnx_session is not None):
             try:
                 if self.torch_model is not None:
+                    _ensure_torch()
                     tensor = self.eval_transform(img).unsqueeze(0)
                     with torch.no_grad():
                         logits = self.torch_model(tensor)
