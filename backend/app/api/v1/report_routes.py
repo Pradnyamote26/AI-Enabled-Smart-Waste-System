@@ -9,7 +9,9 @@ from app.services.cloudinary_service import CloudinaryService
 from app.services.ai_service import AIService
 from app.services.notification_service import NotificationService
 from app.services.security_service import SecurityService
+from app.config import Config
 from app.policies.workflow_policy import WorkflowPolicy
+from app.ml.segregation_guide import get_segregation_guidance, normalize_waste_category
 
 report_bp = Blueprint("report_bp", __name__)
 
@@ -105,6 +107,16 @@ def submit_public_report():
     building_id = data.get("building_id")
     image_payload = data.get("image") # base64 string or file
     reporter_contact = data.get("reporter_contact", "")
+    citizen_corrected_raw = (
+        data.get("citizen_corrected_category")
+        or data.get("citizen_category")
+        or data.get("citizen_override_category")
+    )
+    citizen_corrected_category = (
+        normalize_waste_category(citizen_corrected_raw)
+        if citizen_corrected_raw and str(citizen_corrected_raw).strip()
+        else None
+    )
 
     store = DataStore.get_instance()
 
@@ -201,6 +213,19 @@ def submit_public_report():
     ai_result = None
     uploaded_image_url = None
     if image_payload:
+        # Validate and run Hybrid AI Inference first so invalid/oversized images fail cleanly
+        ai_resp = AIService.analyze_waste_image(
+            image_payload,
+            report_type=report_type,
+            description=description,
+            max_bytes=Config.MAX_CLASSIFY_IMAGE_BYTES,
+        )
+        if ai_resp.get("status") == "FAILED":
+            return jsonify({
+                "error": "INVALID_IMAGE",
+                "message": ai_resp.get("error_message") or "Invalid or corrupted image upload."
+            }), 400
+
         upload_resp = CloudinaryService.upload_image(image_payload, folder="reports")
         uploaded_image_url = upload_resp["secure_url"]
 
@@ -212,26 +237,76 @@ def submit_public_report():
             "upload_status": upload_resp.get("upload_status", "COMPLETED")
         })
 
-        # Run Real AI Inference
-        ai_resp = AIService.analyze_waste_image(image_payload, report_type=report_type)
-        ai_analysis_record = store.insert("ai_analyses", {
+        ai_payload_result = dict(ai_resp.get("result") or {})
+        original_ai_category = ai_payload_result.get("primary_category", "UNKNOWN")
+        effective_category = original_ai_category
+        citizen_corrected = False
+
+        if citizen_corrected_category and citizen_corrected_category != original_ai_category:
+            citizen_corrected = True
+            effective_category = citizen_corrected_category
+            effective_guide = get_segregation_guidance(
+                effective_category,
+                is_mixed=(effective_category == "UNKNOWN"),
+            )
+            ai_payload_result["citizen_corrected"] = True
+            ai_payload_result["citizen_corrected_category"] = citizen_corrected_category
+            ai_payload_result["citizen_corrected_at"] = now_iso
+            ai_payload_result["human_corrected"] = True
+            ai_payload_result["human_corrected_material"] = citizen_corrected_category
+            ai_payload_result["effective_category"] = effective_category
+            ai_payload_result["effective_segregation_guide"] = effective_guide
+
+            # Recalculate triage if citizen flags hazardous or different stream
+            triage_override = AIService.triage_report(
+                report_type=report_type,
+                ai_category=effective_category,
+                is_overflowing=ai_payload_result.get("is_overflowing", False),
+                fill_percentage=ai_payload_result.get("fill_level_percentage"),
+                hours_elapsed=0.0,
+                address_text=address,
+            )
+            ai_payload_result["recommended_priority"] = triage_override.get("recommended_priority")
+            ai_payload_result["priority_score"] = triage_override.get("priority_score")
+            ai_payload_result["triage_queue"] = triage_override.get("triage_queue")
+            if effective_category in ("HAZARDOUS", "UNKNOWN"):
+                ai_resp["status"] = "NEEDS_HUMAN_REVIEW"
+                ai_payload_result["needs_human_review"] = True
+        else:
+            ai_payload_result["citizen_corrected"] = False
+            ai_payload_result["citizen_corrected_category"] = citizen_corrected_category
+            ai_payload_result["effective_category"] = effective_category
+
+        ai_resp["result"] = ai_payload_result
+
+        store.insert("ai_analyses", {
             "report_id": report_id,
             "image_id": img_record["id"],
             "analysis_type": "WASTE_CLASSIFICATION",
             "model_name": ai_resp["model_name"],
             "model_version": ai_resp["model_version"],
-            "result": ai_resp["result"],
+            "deployment_mode": ai_resp.get("deployment_mode"),
+            "inference_source": ai_resp.get("inference_source"),
+            "result": ai_payload_result,
             "confidence": ai_resp["confidence"],
             "status": ai_resp["status"],
+            "citizen_corrected": citizen_corrected,
+            "citizen_corrected_category": citizen_corrected_category,
             "error_message": ai_resp.get("error_message")
         })
 
         ai_result = ai_resp
-        if ai_resp.get("result"):
-            suggested_pri = ai_resp["result"].get("recommended_priority")
+        report_record["ai_predicted_category"] = original_ai_category
+        report_record["ai_confidence"] = ai_resp.get("confidence")
+        report_record["citizen_corrected_category"] = citizen_corrected_category if citizen_corrected else None
+        report_record["effective_waste_category"] = effective_category
+        report_record["needs_human_review"] = ai_resp.get("status") == "NEEDS_HUMAN_REVIEW"
+
+        if ai_payload_result:
+            suggested_pri = ai_payload_result.get("recommended_priority")
             report_record["priority_suggested_by_ai"] = suggested_pri
             report_record["priority"] = suggested_pri or "MEDIUM"
-            report_record["triage_queue"] = ai_resp["result"].get("triage_queue", "GENERAL_COMPACTOR")
+            report_record["triage_queue"] = ai_payload_result.get("triage_queue", "GENERAL_COMPACTOR")
             report_record["status"] = "PENDING_REVIEW"
 
         # Duplicate detection check
@@ -266,7 +341,9 @@ def submit_public_report():
         "display_id": report_record["tracking_token_display"],
         "status": report_record["status"],
         "priority": report_record["priority"],
-        "ai_analysis": ai_result
+        "ai_analysis": ai_result,
+        "citizen_corrected_category": report_record.get("citizen_corrected_category"),
+        "effective_waste_category": report_record.get("effective_waste_category")
     }), 201
 
 @report_bp.route("/public/track/<tracking_token>", methods=["GET"])
@@ -322,6 +399,26 @@ def track_report_by_token(tracking_token):
     from app.api.v1.tracking_routes import get_public_live_tracking_for_report
     live_tracking = get_public_live_tracking_for_report(report)
 
+    ai_summary = None
+    if ai_records:
+        rec = ai_records[0]
+        res_obj = dict(rec.get("result") or {})
+        effective_cat = res_obj.get("effective_category") or res_obj.get("primary_category") or "UNKNOWN"
+        seg_guide = res_obj.get("effective_segregation_guide") or res_obj.get("segregation_guide") or get_segregation_guidance(effective_cat)
+        ai_summary = {
+            **res_obj,
+            "model_name": rec.get("model_name"),
+            "model_version": rec.get("model_version"),
+            "deployment_mode": rec.get("deployment_mode"),
+            "inference_source": rec.get("inference_source") or res_obj.get("inference_source"),
+            "confidence": rec.get("confidence"),
+            "status": rec.get("status"),
+            "citizen_corrected": rec.get("citizen_corrected", res_obj.get("citizen_corrected", False)),
+            "citizen_corrected_category": rec.get("citizen_corrected_category") or res_obj.get("citizen_corrected_category"),
+            "effective_category": effective_cat,
+            "segregation_guide": seg_guide,
+        }
+
     safe_payload = {
         "report_number": report.get("report_number"),
         "report_type": report.get("report_type"),
@@ -334,12 +431,15 @@ def track_report_by_token(tracking_token):
         "status_reason": report.get("status_transition_reason"),
         "rejection_reason": report.get("rejection_reason"),
         "reopen_reason": report.get("reopen_reason"),
+        "citizen_corrected_category": report.get("citizen_corrected_category"),
+        "effective_waste_category": report.get("effective_waste_category"),
+        "needs_human_review": report.get("needs_human_review", False),
         "assigned_vehicle": {
             "vehicle_number": vehicle.get("vehicle_number"),
             "vehicle_type": vehicle.get("vehicle_type")
         } if vehicle else None,
         "images": [{"secure_url": img["secure_url"], "role": img.get("image_role")} for img in images],
-        "ai_summary": ai_records[0].get("result") if ai_records else None,
+        "ai_summary": ai_summary,
         "complaints": complaints,
         "followups": followups,
         "proofs": safe_proofs,

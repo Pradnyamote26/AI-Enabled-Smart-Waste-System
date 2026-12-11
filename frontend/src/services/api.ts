@@ -237,6 +237,8 @@ export const api = {
 
   // AI Diagnostics & Insights
   getModelInfo: () => request<any>('/ai/model-info'),
+  classifyPublicImage: (image: string, reportType?: string, description?: string) =>
+    request<any>('/public/classify-image', { method: 'POST', body: JSON.stringify({ image, report_type: reportType, description }) }),
   analyzeImage: (image: string, reportType?: string) =>
     request<any>('/ai/analyze-image', { method: 'POST', body: JSON.stringify({ image, report_type: reportType }) }),
   getAdminAIInsights: () => request<any>('/admin/ai/insights'),

@@ -661,7 +661,11 @@ export const AdminPortal: React.FC = () => {
     setAssignVehicleId(vehicles.find(v => v.status === 'AVAILABLE')?.id || '');
     setAssignDriverId(drivers.find(d => d.is_active)?.id || '');
     if (selectedReportDetail?.ai_analysis?.result) {
-      setOverrideCategory(selectedReportDetail.ai_analysis.result.primary_material || 'GENERAL_MIXED');
+      setOverrideCategory(
+        selectedReportDetail.ai_analysis.result.primary_material ||
+        selectedReportDetail.ai_analysis.result.primary_category ||
+        'GENERAL_MIXED'
+      );
       setOverridePriority(selectedReportDetail.priority || 'MEDIUM');
     } else {
       setOverrideCategory('GENERAL_MIXED');
@@ -1687,7 +1691,7 @@ export const AdminPortal: React.FC = () => {
                         {r.ai_analysis?.result ? (
                           <span className="badge badge-active" title={`Confidence: ${Math.round(r.ai_analysis.confidence * 100)}%`}>
                             {r.ai_analysis.result.human_corrected ? '✏️ ' : '🤖 '}
-                            {r.ai_analysis.result.human_corrected_material || r.ai_analysis.result.primary_material}
+                            {r.ai_analysis.result.human_corrected_material || r.ai_analysis.result.primary_material || r.ai_analysis.result.primary_category || 'UNKNOWN'}
                           </span>
                         ) : (
                           <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>No AI scan</span>
@@ -3463,7 +3467,7 @@ export const AdminPortal: React.FC = () => {
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.5rem', fontSize: '0.85rem' }}>
                     <div>
                       <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>PRIMARY MATERIAL</div>
-                      <strong>{selectedReportDetail.ai_analysis.result?.human_corrected_material || selectedReportDetail.ai_analysis.result?.primary_material || 'MIXED'}</strong>
+                      <strong>{selectedReportDetail.ai_analysis.result?.human_corrected_material || selectedReportDetail.ai_analysis.result?.primary_material || selectedReportDetail.ai_analysis.result?.primary_category || 'MIXED'}</strong>
                     </div>
                     <div>
                       <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>CONFIDENCE</div>

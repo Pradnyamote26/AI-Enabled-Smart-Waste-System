@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   PlusCircle, Search, Calendar, Bell, HelpCircle, AlertTriangle,
   Truck, CheckCircle2, Clock, MapPin, Radio, Shield,
@@ -9,6 +9,7 @@ import {
 import { api } from '../../services/api';
 import { MapComponent } from '../../components/MapComponent';
 import type { MapMarkerItem } from '../../components/MapComponent';
+import { WasteClassificationCard } from '../../components/WasteClassificationCard';
 
 export type PublicPortalTab =
   | 'home'
@@ -70,6 +71,11 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   const [reportLat, setReportLat] = useState(19.0760);
   const [reportLng, setReportLng] = useState(72.9975);
   const [reportImagePreview, setReportImagePreview] = useState<string | null>(null);
+  const [liveAiAnalysis, setLiveAiAnalysis] = useState<any | null>(null);
+  const [isAnalyzingImage, setIsAnalyzingImage] = useState(false);
+  const [aiClassifyError, setAiClassifyError] = useState<string | null>(null);
+  const [citizenCorrectedCategory, setCitizenCorrectedCategory] = useState<string>('');
+  const reportFileInputRef = useRef<HTMLInputElement | null>(null);
   const [isSubmittingReport, setIsSubmittingReport] = useState(false);
   const [reportSubmitSuccess, setReportSubmitSuccess] = useState<any | null>(null);
   const [reportSubmitError, setReportSubmitError] = useState<string | null>(null);
@@ -211,17 +217,43 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
 
   const handleReportImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      if (file.size > 8 * 1024 * 1024) {
-        setReportSubmitError('Image size exceeds 8MB limit. Please upload a smaller photo.');
-        return;
-      }
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setReportImagePreview(reader.result as string);
-      };
-      reader.readAsDataURL(file);
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      setAiClassifyError('Unsupported file format. Please upload a JPG, PNG, or WEBP image.');
+      return;
     }
+
+    if (file.size > 8 * 1024 * 1024) {
+      setAiClassifyError('Image size exceeds the 8MB limit. Please upload a smaller photo.');
+      setReportSubmitError('Image size exceeds 8MB limit. Please upload a smaller photo.');
+      return;
+    }
+
+    setReportSubmitError(null);
+    setAiClassifyError(null);
+    setLiveAiAnalysis(null);
+    setCitizenCorrectedCategory('');
+
+    const reader = new FileReader();
+    reader.onloadend = async () => {
+      const dataUrl = reader.result as string;
+      setReportImagePreview(dataUrl);
+      setIsAnalyzingImage(true);
+      try {
+        const res = await api.classifyPublicImage(dataUrl, reportType, reportDesc);
+        setLiveAiAnalysis(res);
+        const predicted = res?.result?.primary_category;
+        if (predicted) {
+          setCitizenCorrectedCategory(predicted);
+        }
+      } catch (err: any) {
+        setAiClassifyError(err.message || 'Unable to classify image automatically. You can still submit your report.');
+      } finally {
+        setIsAnalyzingImage(false);
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleRequestGps = () => {
@@ -261,6 +293,11 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
     setReportSubmitSuccess(null);
 
     try {
+      const aiPredictedCat = liveAiAnalysis?.result?.primary_category;
+      const hasCitizenCorrection =
+        Boolean(citizenCorrectedCategory) &&
+        (!aiPredictedCat || citizenCorrectedCategory !== aiPredictedCat);
+
       const payload = {
         report_type: reportType,
         latitude: reportLat,
@@ -268,7 +305,8 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
         address_text: reportAddress || `Coordinate (${reportLat.toFixed(4)}, ${reportLng.toFixed(4)})`,
         description: reportDesc,
         reporter_contact: reportContact,
-        image: reportImagePreview || undefined
+        image: reportImagePreview || undefined,
+        citizen_corrected_category: hasCitizenCorrection ? citizenCorrectedCategory : undefined
       };
 
       const res = await api.submitPublicReport(payload);
@@ -915,6 +953,15 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                   </div>
                 )}
 
+                {reportSubmitSuccess.ai_analysis && (
+                  <div style={{ maxWidth: '600px', margin: '0 auto 1.5rem' }}>
+                    <WasteClassificationCard
+                      analysis={reportSubmitSuccess.ai_analysis}
+                      title="Saved AI Waste Classification & Disposal Guide"
+                    />
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center' }}>
                   <button
                     onClick={() => {
@@ -936,6 +983,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                       setReportSubmitSuccess(null);
                       setReportDesc('');
                       setReportImagePreview(null);
+                      setLiveAiAnalysis(null);
+                      setAiClassifyError(null);
+                      setCitizenCorrectedCategory('');
                     }}
                     className="btn btn-secondary"
                   >
@@ -1229,6 +1279,15 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                           </h3>
                         </div>
 
+                        <input
+                          ref={reportFileInputRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          onChange={handleReportImageUpload}
+                          style={{ display: 'none' }}
+                        />
+
                         <div style={{
                           border: '2px dashed var(--border-color)',
                           borderRadius: 'var(--radius-md)',
@@ -1244,13 +1303,24 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                                 alt="Incident Preview"
                                 style={{ maxHeight: '180px', borderRadius: 'var(--radius-sm)', objectFit: 'cover', margin: '0 auto 0.75rem', display: 'block', boxShadow: '0 2px 8px rgba(0,0,0,0.1)' }}
                               />
-                              <div style={{ display: 'flex', justifyContent: 'center', gap: '0.5rem', alignItems: 'center' }}>
-                                <span style={{ fontSize: '0.75rem', color: '#16a34a', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                                  <CheckCircle2 size={13} /> Photo Ready for AI Analysis
-                                </span>
+                              <div style={{ display: 'flex', justifyContent: 'center', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
                                 <button
                                   type="button"
-                                  onClick={() => setReportImagePreview(null)}
+                                  onClick={() => reportFileInputRef.current?.click()}
+                                  className="btn btn-sm btn-outline"
+                                  style={{ fontSize: '0.75rem' }}
+                                >
+                                  Change Photo
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReportImagePreview(null);
+                                    setLiveAiAnalysis(null);
+                                    setAiClassifyError(null);
+                                    setCitizenCorrectedCategory('');
+                                    if (reportFileInputRef.current) reportFileInputRef.current.value = '';
+                                  }}
                                   className="btn btn-sm btn-danger"
                                   style={{ fontSize: '0.75rem' }}
                                 >
@@ -1259,23 +1329,37 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                               </div>
                             </div>
                           ) : (
-                            <label style={{ cursor: 'pointer', display: 'block', padding: '0.5rem' }}>
+                            <div
+                              onClick={() => reportFileInputRef.current?.click()}
+                              role="button"
+                              tabIndex={0}
+                              onKeyDown={(ev) => {
+                                if (ev.key === 'Enter' || ev.key === ' ') reportFileInputRef.current?.click();
+                              }}
+                              style={{ cursor: 'pointer', display: 'block', padding: '0.5rem' }}
+                            >
                               <Camera size={34} style={{ color: 'var(--forest-700)', margin: '0 auto 0.5rem' }} />
                               <span style={{ fontSize: '0.92rem', fontWeight: 700, color: 'var(--forest-900)', display: 'block' }}>
                                 Take Photo or Upload Image
                               </span>
                               <span style={{ fontSize: '0.76rem', color: 'var(--text-subtle)', display: 'block', marginTop: '0.2rem' }}>
-                                Supports JPG, PNG up to 8MB. Automatically analyzed for waste category & volume.
+                                Supports JPG, PNG, WEBP up to 8MB. Instantly analyzed for waste type & segregation rules.
                               </span>
-                              <input
-                                type="file"
-                                accept="image/*"
-                                onChange={handleReportImageUpload}
-                                style={{ display: 'none' }}
-                              />
-                            </label>
+                            </div>
                           )}
                         </div>
+
+                        {(isAnalyzingImage || liveAiAnalysis || aiClassifyError) && (
+                          <WasteClassificationCard
+                            analysis={liveAiAnalysis}
+                            isAnalyzing={isAnalyzingImage}
+                            errorMsg={aiClassifyError}
+                            citizenCorrectedCategory={citizenCorrectedCategory}
+                            onCitizenCategoryChange={setCitizenCorrectedCategory}
+                            allowCorrection={true}
+                            onRetryUpload={() => reportFileInputRef.current?.click()}
+                          />
+                        )}
                       </div>
 
                       {/* Security & Token Guarantee Pill */}
@@ -1548,6 +1632,16 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                     </div>
                   )}
                 </div>
+
+                {/* Saved AI Waste Classification & Segregation Analysis */}
+                {activeReport.ai_summary && (
+                  <div style={{ marginBottom: '1.5rem' }}>
+                    <WasteClassificationCard
+                      analysis={activeReport.ai_summary}
+                      title="Saved AI Waste Classification & Segregation Guide"
+                    />
+                  </div>
+                )}
 
                 {/* Evidence Photos (Before & After) */}
                 {((activeReport.images && activeReport.images.length > 0) || (activeReport.proofs && activeReport.proofs.length > 0)) && (
