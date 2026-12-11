@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import json
 import logging
@@ -10,12 +11,14 @@ from app.ml.segregation_guide import CANONICAL_CATEGORIES, normalize_waste_categ
 
 logger = logging.getLogger(__name__)
 
-try:
-    import google.generativeai as genai
-    HAS_GEMINI_SDK = True
-except ImportError:
-    genai = None
-    HAS_GEMINI_SDK = False
+
+def _get_genai_sdk():
+    """Import google.generativeai lazily so gRPC/protobuf are not loaded at boot."""
+    try:
+        import google.generativeai as genai
+        return genai
+    except ImportError:
+        return None
 
 
 class GeminiVisionService:
@@ -40,7 +43,7 @@ class GeminiVisionService:
 
     @classmethod
     def is_configured(cls) -> bool:
-        return bool(HAS_GEMINI_SDK and cls._get_api_key())
+        return bool(importlib.util.find_spec("google.generativeai") is not None and cls._get_api_key())
 
     @classmethod
     def _prepare_image(cls, image_data) -> Image.Image:
@@ -82,7 +85,8 @@ class GeminiVisionService:
         - FAILED: API/network/timeout/parse failure (caller should recommend human review)
         """
         api_key = cls._get_api_key()
-        if not HAS_GEMINI_SDK:
+        genai = _get_genai_sdk()
+        if genai is None:
             return {
                 "status": "UNAVAILABLE",
                 "available": False,
